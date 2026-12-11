@@ -1,0 +1,69 @@
+// includes
+#include <poll.h>
+#include <chrono>
+
+// struct Encoder: trocar `int sock = -1;` por
+std::atomic<int> sock{-1};
+std::mutex sock_mu;
+
+// try_connect(): trocar `sock = s;` por
+{ std::lock_guard<std::mutex> lk(sock_mu); sock = s; }
+
+// close_sock(): substituir o corpo por
+std::lock_guard<std::mutex> lk(sock_mu);
+int fd = sock.load();
+if (fd >= 0) { ::close(fd); sock = -1; }
+
+// novo método de Encoder
+int poll_packet(uint8_t* out, int cap, int timeout_ms) {
+  if (stop.load() || cap < static_cast<int>(sizeof(PacketHeader))) return -1;
+  std::unique_lock<std::mutex> lk(sock_mu);
+  int fd = sock.load();
+  if (fd < 0) {
+    lk.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(std::max(timeout_ms, 1), 20)));
+    return 0;
+  }
+  pollfd pfd{fd, POLLIN, 0};
+  if (::poll(&pfd, 1, timeout_ms) <= 0) return 0;
+  auto recv_full = [&](uint8_t* p, size_t n) -> bool {
+    while (n) {
+      pollfd q{fd, POLLIN, 0};
+      if (::poll(&q, 1, 1000) <= 0) return false;
+      ssize_t k = ::recv(fd, p, n, 0);
+      if (k < 0 && errno == EINTR) continue;
+      if (k <= 0) return false;
+      p += k;
+      n -= static_cast<size_t>(k);
+    }
+    return true;
+  };
+  PacketHeader h{};
+  bool ok = recv_full(reinterpret_cast<uint8_t*>(&h), sizeof h) && h.magic == kMagic &&
+            sizeof h + h.payload_size <= static_cast<size_t>(cap);
+  if (ok) {
+    std::memcpy(out, &h, sizeof h);
+    ok = h.payload_size == 0 || recv_full(out + sizeof h, h.payload_size);
+  }
+  if (!ok) {
+    ::close(fd);
+    sock = -1;
+    need_key.store(true);
+    return 0;
+  }
+  return static_cast<int>(sizeof h + h.payload_size);
+}
+
+// novo JNI (dentro do extern "C")
+JNIEXPORT jint JNICALL Java_com_winlator_link_MediaEncoder_nativePollPacket(
+    JNIEnv* env, jclass, jlong handle, jbyteArray arr, jint timeout_ms) {
+  auto* e = reinterpret_cast<Encoder*>(handle);
+  if (!e || !arr) return -1;
+  jsize cap = env->GetArrayLength(arr);
+  std::vector<uint8_t> tmp(static_cast<size_t>(cap));
+  int n = e->poll_packet(tmp.data(), cap, timeout_ms);
+  if (n > 0) env->SetByteArrayRegion(arr, 0, n, reinterpret_cast<const jbyte*>(tmp.data()));
+  return n;
+}
+
+adb shell am start-foreground-service -n com.winlator/.link.HeadlessStreamService -a com.winlator.link.action.START --es exe_path 'Z:\Jogos\game.exe' --es profile 3D --ei container_id 1 --ei width 1920 --ei height 1080 --ei fps 60 --ei bitrate_kbps 12000 --es codec H265

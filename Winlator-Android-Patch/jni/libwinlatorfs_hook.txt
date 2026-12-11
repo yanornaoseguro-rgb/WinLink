@@ -1,0 +1,1062 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <stdarg.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "common/protocol.h"
+
+#define WL_EXPORT extern "C" __attribute__((visibility("default"), used))
+
+#define REAL(ret, name, ...) \
+  static const auto real_##name = reinterpret_cast<ret (*)(__VA_ARGS__)>(dlsym(RTLD_NEXT, #name))
+
+namespace {
+
+using namespace wl::proto;
+
+static_assert(std::endian::native == std::endian::little);
+
+constexpr std::string_view kMount = "/mnt/pc_drive";
+constexpr uint64_t kBlock = 256ull * 1024;
+constexpr size_t kCacheBytes = 192ull * 1024 * 1024;
+constexpr uint64_t kReadAhead = 6;
+constexpr size_t kQueueMax = 64;
+constexpr uint32_t kMaxPayload = 64u * 1024 * 1024;
+constexpr uint32_t kDirPage = 128;
+
+uint64_t now_us() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000ull;
+}
+
+uint64_t fnv1a(std::string_view s) {
+  uint64_t h = 1469598103934665603ull;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void real_close_fd(int fd) {
+  REAL(int, close, int);
+  if (real_close) real_close(fd);
+}
+
+int status_errno(int32_t s) {
+  switch (static_cast<FsStatus>(s)) {
+    case FsStatus::Ok:
+    case FsStatus::EndOfDir:
+    case FsStatus::EndOfFile: return 0;
+    case FsStatus::NotFound: return ENOENT;
+    case FsStatus::AccessDenied: return EACCES;
+    case FsStatus::InvalidHandle: return EBADF;
+    case FsStatus::InvalidArgument: return EINVAL;
+    case FsStatus::IoError:
+    default: return EIO;
+  }
+}
+
+// ---------------------------------------------------------------- rede
+
+class Net {
+ public:
+  std::mutex mu;
+
+  uint32_t next_id() { return ++rid_; }
+
+  void drop() {
+    if (sock_ >= 0) {
+      real_close_fd(sock_);
+      sock_ = -1;
+    }
+  }
+
+  bool send_all(const void* data, size_t n) {
+    auto* p = static_cast<const uint8_t*>(data);
+    while (n) {
+      ssize_t r = ::send(sock_, p, n, MSG_NOSIGNAL);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) {
+        drop();
+        return false;
+      }
+      p += r;
+      n -= static_cast<size_t>(r);
+    }
+    return true;
+  }
+
+  bool recv_all(void* data, size_t n) {
+    auto* p = static_cast<uint8_t*>(data);
+    while (n) {
+      ssize_t r = ::recv(sock_, p, n, 0);
+      if (r < 0 && errno == EINTR) continue;
+      if (r <= 0) {
+        drop();
+        return false;
+      }
+      p += r;
+      n -= static_cast<size_t>(r);
+    }
+    return true;
+  }
+
+  bool skip(uint32_t n) {
+    uint8_t tmp[4096];
+    while (n) {
+      size_t c = std::min<size_t>(n, sizeof tmp);
+      if (!recv_all(tmp, c)) return false;
+      n -= static_cast<uint32_t>(c);
+    }
+    return true;
+  }
+
+  bool connect_locked() {
+    if (sock_ >= 0) return true;
+    int s = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return false;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(kControlPort);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+      real_close_fd(s);
+      return false;
+    }
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    timeval tv{10, 0};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int buf = 1 << 20;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+    sock_ = s;
+    return true;
+  }
+
+  // mu deve estar travado. Em sucesso, 'tail' = bytes variaveis ainda pendentes no socket.
+  template <class Req, class Resp>
+  bool call(MsgType t, const Req& rq, Resp& rs, uint32_t& tail) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      if (!connect_locked()) return false;
+      PacketHeader h{};
+      h.magic = kMagic;
+      h.type = static_cast<uint8_t>(t);
+      h.version = kVersion;
+      h.flags = 0;
+      h.payload_size = sizeof(Req);
+      h.sequence = ++seq_;
+      h.timestamp_us = now_us();
+      uint8_t buf[sizeof(PacketHeader) + sizeof(Req)];
+      std::memcpy(buf, &h, sizeof h);
+      std::memcpy(buf + sizeof h, &rq, sizeof rq);
+      PacketHeader rh{};
+      if (send_all(buf, sizeof buf) && recv_all(&rh, sizeof rh) && rh.magic == kMagic &&
+          rh.payload_size >= sizeof(Resp) && rh.payload_size <= kMaxPayload &&
+          recv_all(&rs, sizeof rs)) {
+        if (rs.request_id == rq.request_id) {
+          tail = rh.payload_size - static_cast<uint32_t>(sizeof(Resp));
+          return true;
+        }
+        drop();
+      }
+      drop();
+    }
+    return false;
+  }
+
+ private:
+  int sock_ = -1;
+  uint32_t seq_ = 0;
+  uint32_t rid_ = 0;
+};
+
+// ---------------------------------------------------------------- cache LRU
+
+class BlockCache {
+ public:
+  using Block = std::shared_ptr<const std::vector<uint8_t>>;
+
+  Block get(uint64_t file, uint64_t blk) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(Key{file, blk});
+    if (it == map_.end()) return nullptr;
+    lru_.splice(lru_.begin(), lru_, it->second);
+    return it->second->second;
+  }
+
+  bool contains(uint64_t file, uint64_t blk) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.find(Key{file, blk}) != map_.end();
+  }
+
+  void put(uint64_t file, uint64_t blk, Block b) {
+    std::lock_guard<std::mutex> lk(mu_);
+    Key k{file, blk};
+    auto it = map_.find(k);
+    if (it != map_.end()) {
+      lru_.splice(lru_.begin(), lru_, it->second);
+      return;
+    }
+    bytes_ += b->size();
+    lru_.emplace_front(k, std::move(b));
+    map_[k] = lru_.begin();
+    while (bytes_ > kCacheBytes && lru_.size() > 1) {
+      auto& last = lru_.back();
+      bytes_ -= last.second->size();
+      map_.erase(last.first);
+      lru_.pop_back();
+    }
+  }
+
+ private:
+  struct Key {
+    uint64_t file, blk;
+    bool operator==(const Key& o) const { return file == o.file && blk == o.blk; }
+  };
+  struct KeyHash {
+    size_t operator()(const Key& k) const {
+      return static_cast<size_t>(k.file ^ (k.blk * 0x9E3779B97F4A7C15ull + (k.file << 6) + (k.file >> 2)));
+    }
+  };
+  using List = std::list<std::pair<Key, Block>>;
+
+  std::mutex mu_;
+  List lru_;
+  std::unordered_map<Key, List::iterator, KeyHash> map_;
+  size_t bytes_ = 0;
+};
+
+// ---------------------------------------------------------------- estado
+
+struct VFile {
+  std::string path;  // caminho remoto normalizado
+  uint64_t file_id = 0;
+  uint32_t handle = 0;
+  uint64_t size = 0;
+  bool is_dir = false;
+  std::atomic<bool> closed{false};
+  std::mutex pos_mu;
+  int64_t pos = 0;
+  std::atomic<uint64_t> last_blk{~0ull};
+  std::atomic<uint32_t> run{0};
+  std::atomic<uint64_t> ra_upto{0};
+};
+using VFilePtr = std::shared_ptr<VFile>;
+
+struct VDir {
+  std::string path;
+  uint32_t next_index = 0;
+  uint32_t emitted = 0;
+  bool eof = false;
+  std::vector<FsDirEntry> ents;
+  size_t pos = 0;
+  struct dirent ent;
+#if !defined(__LP64__)
+  struct dirent64 ent64;
+#endif
+};
+
+struct Globals {
+  Net net;
+  BlockCache cache;
+  std::mutex fd_mu;
+  std::unordered_map<int, VFilePtr> files;
+  std::atomic<int> nfiles{0};
+  std::mutex dir_mu;
+  std::unordered_map<const void*, std::unique_ptr<VDir>> dirs;
+  std::atomic<int> ndirs{0};
+  std::mutex pf_mu;
+  std::condition_variable pf_cv;
+  std::deque<std::pair<VFilePtr, uint64_t>> pf_q;
+  std::once_flag pf_once;
+};
+
+Globals& G() {
+  static Globals* g = new Globals();  // nunca destruido de proposito
+  return *g;
+}
+
+VFilePtr vfile(int fd) {
+  auto& g = G();
+  if (g.nfiles.load(std::memory_order_relaxed) == 0) return nullptr;
+  std::lock_guard<std::mutex> lk(g.fd_mu);
+  auto it = g.files.find(fd);
+  return it == g.files.end() ? nullptr : it->second;
+}
+
+// ---------------------------------------------------------------- caminhos
+
+std::string normalize(std::string_view p) {
+  std::vector<std::string_view> parts;
+  size_t i = 0;
+  while (i <= p.size()) {
+    size_t j = p.find('/', i);
+    if (j == std::string_view::npos) j = p.size();
+    std::string_view seg = p.substr(i, j - i);
+    if (seg == "..") {
+      if (!parts.empty()) parts.pop_back();
+    } else if (!seg.empty() && seg != ".") {
+      parts.push_back(seg);
+    }
+    i = j + 1;
+  }
+  std::string out;
+  for (auto s : parts) {
+    out += '/';
+    out.append(s);
+  }
+  if (out.empty()) out = "/";
+  return out;
+}
+
+bool map_abs(std::string_view abs, std::string& remote) {
+  std::string n = normalize(abs);
+  if (n.size() < kMount.size() || n.compare(0, kMount.size(), kMount) != 0) return false;
+  if (n.size() > kMount.size() && n[kMount.size()] != '/') return false;
+  remote = n.size() == kMount.size() ? std::string("/") : n.substr(kMount.size());
+  return true;
+}
+
+bool resolve_path(int dirfd, const char* path, std::string& remote) {
+  if (!path || !path[0]) return false;
+  if (path[0] == '/') {
+    if (!std::strstr(path, "pc_drive")) return false;
+    return map_abs(path, remote);
+  }
+  if (dirfd == AT_FDCWD) {
+    char cwd[PATH_MAX];
+    if (!::getcwd(cwd, sizeof cwd)) return false;
+    std::string full(cwd);
+    full += '/';
+    full += path;
+    return map_abs(full, remote);
+  }
+  auto f = vfile(dirfd);
+  if (f && f->is_dir) {
+    remote = normalize(f->path + "/" + path);
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- operacoes remotas
+
+int fs_open(const std::string& path, uint32_t& handle, uint64_t& size) {
+  if (path.size() >= kMaxPath) return ENAMETOOLONG;
+  FsOpenRequest rq{};
+  rq.flags = 0;
+  std::memcpy(rq.path, path.data(), path.size());
+  FsOpenResponse rs{};
+  uint32_t tail = 0;
+  Net& n = G().net;
+  std::lock_guard<std::mutex> lk(n.mu);
+  rq.request_id = n.next_id();
+  if (!n.call(MsgType::FsOpen, rq, rs, tail) || !n.skip(tail)) return EIO;
+  if (rs.status != 0) {
+    int e = status_errno(rs.status);
+    return e ? e : EIO;
+  }
+  handle = rs.handle;
+  size = rs.size;
+  return 0;
+}
+
+int fs_stat(const std::string& path, FsStatResponse& out) {
+  if (path.size() >= kMaxPath) return ENAMETOOLONG;
+  FsStatRequest rq{};
+  std::memcpy(rq.path, path.data(), path.size());
+  uint32_t tail = 0;
+  Net& n = G().net;
+  std::lock_guard<std::mutex> lk(n.mu);
+  rq.request_id = n.next_id();
+  if (!n.call(MsgType::FsStat, rq, out, tail) || !n.skip(tail)) return EIO;
+  if (out.status != 0) {
+    int e = status_errno(out.status);
+    return e ? e : EIO;
+  }
+  return 0;
+}
+
+int fs_readdir(const std::string& path, uint32_t start, std::vector<FsDirEntry>& out,
+               uint32_t& next, bool& eof) {
+  if (path.size() >= kMaxPath) return ENAMETOOLONG;
+  FsReadDirRequest rq{};
+  rq.start_index = start;
+  rq.max_entries = kDirPage;
+  std::memcpy(rq.path, path.data(), path.size());
+  FsReadDirResponse rs{};
+  uint32_t tail = 0;
+  Net& n = G().net;
+  std::lock_guard<std::mutex> lk(n.mu);
+  rq.request_id = n.next_id();
+  out.clear();
+  if (!n.call(MsgType::FsReadDir, rq, rs, tail)) return EIO;
+  FsStatus st = static_cast<FsStatus>(rs.status);
+  if (st != FsStatus::Ok && st != FsStatus::EndOfDir) {
+    if (!n.skip(tail)) return EIO;
+    int e = status_errno(rs.status);
+    return e ? e : EIO;
+  }
+  uint64_t need = static_cast<uint64_t>(rs.count) * sizeof(FsDirEntry);
+  if (need > tail) {
+    n.drop();
+    return EIO;
+  }
+  out.resize(rs.count);
+  if (rs.count && !n.recv_all(out.data(), static_cast<size_t>(need))) {
+    out.clear();
+    return EIO;
+  }
+  if (!n.skip(tail - static_cast<uint32_t>(need))) return EIO;
+  next = rs.next_index;
+  eof = st == FsStatus::EndOfDir || rs.count == 0;
+  return 0;
+}
+
+void vclose(const VFilePtr& f) {
+  Net& n = G().net;
+  std::lock_guard<std::mutex> lk(n.mu);
+  if (f->closed.exchange(true) || f->is_dir) return;
+  FsCloseRequest rq{};
+  rq.request_id = n.next_id();
+  rq.handle = f->handle;
+  FsCloseResponse rs{};
+  uint32_t tail = 0;
+  if (n.call(MsgType::FsClose, rq, rs, tail)) n.skip(tail);
+}
+
+void fs_close_handle(uint32_t handle) {
+  Net& n = G().net;
+  std::lock_guard<std::mutex> lk(n.mu);
+  FsCloseRequest rq{};
+  rq.request_id = n.next_id();
+  rq.handle = handle;
+  FsCloseResponse rs{};
+  uint32_t tail = 0;
+  if (n.call(MsgType::FsClose, rq, rs, tail)) n.skip(tail);
+}
+
+// ---------------------------------------------------------------- blocos + read-ahead
+
+bool fetch_block(VFile& f, uint64_t blk, std::vector<uint8_t>& out) {
+  uint64_t start = blk * kBlock;
+  if (start >= f.size) {
+    out.clear();
+    return false;
+  }
+  size_t want = static_cast<size_t>(std::min<uint64_t>(kBlock, f.size - start));
+  out.resize(want);
+  size_t got = 0;
+  Net& n = G().net;
+  while (got < want) {
+    FsReadChunkRequest rq{};
+    FsReadChunkResponse rs{};
+    uint32_t tail = 0;
+    std::lock_guard<std::mutex> lk(n.mu);
+    if (f.closed.load()) return false;
+    rq.request_id = n.next_id();
+    rq.handle = f.handle;
+    rq.offset = start + got;
+    rq.length = static_cast<uint32_t>(want - got);
+    if (!n.call(MsgType::FsReadChunk, rq, rs, tail)) return false;
+    if (rs.status != 0) {
+      if (!n.skip(tail)) return false;
+      if (static_cast<FsStatus>(rs.status) != FsStatus::EndOfFile) return false;
+      break;
+    }
+    size_t take = std::min<size_t>({static_cast<size_t>(rs.bytes_read), static_cast<size_t>(tail), want - got});
+    if (!n.recv_all(out.data() + got, take) || !n.skip(tail - static_cast<uint32_t>(take))) return false;
+    if (take == 0) break;
+    got += take;
+  }
+  out.resize(got);
+  return got > 0;
+}
+
+void prefetch_worker() {
+  auto& g = G();
+  for (;;) {
+    std::pair<VFilePtr, uint64_t> t;
+    {
+      std::unique_lock<std::mutex> lk(g.pf_mu);
+      g.pf_cv.wait(lk, [&] { return !g.pf_q.empty(); });
+      t = std::move(g.pf_q.front());
+      g.pf_q.pop_front();
+    }
+    if (t.first->closed.load() || g.cache.contains(t.first->file_id, t.second)) continue;
+    auto v = std::make_shared<std::vector<uint8_t>>();
+    if (fetch_block(*t.first, t.second, *v)) g.cache.put(t.first->file_id, t.second, v);
+  }
+}
+
+void enqueue_prefetch(const VFilePtr& f, uint64_t blk) {
+  auto& g = G();
+  std::call_once(g.pf_once, [] { std::thread(prefetch_worker).detach(); });
+  {
+    std::lock_guard<std::mutex> lk(g.pf_mu);
+    if (g.pf_q.size() >= kQueueMax) return;
+    g.pf_q.emplace_back(f, blk);
+  }
+  g.pf_cv.notify_one();
+}
+
+void note_access(const VFilePtr& f, uint64_t blk) {
+  uint64_t last = f->last_blk.exchange(blk, std::memory_order_relaxed);
+  bool sequential = (blk == last) || (blk == last + 1);
+  if (!sequential) {
+    f->run.store(0);
+    f->ra_upto.store(blk);
+    return;
+  }
+  if (f->run.fetch_add(1) + 1 < 2) return;
+  uint64_t nblocks = (f->size + kBlock - 1) / kBlock;
+  if (nblocks == 0) return;
+  uint64_t target = std::min(blk + kReadAhead, nblocks - 1);
+  uint64_t from = std::max(f->ra_upto.load(), blk) + 1;
+  for (uint64_t b = from; b <= target; ++b) enqueue_prefetch(f, b);
+  if (target >= from) f->ra_upto.store(target);
+}
+
+BlockCache::Block get_block(const VFilePtr& f, uint64_t blk) {
+  auto& g = G();
+  if (auto b = g.cache.get(f->file_id, blk)) return b;
+  auto v = std::make_shared<std::vector<uint8_t>>();
+  if (!fetch_block(*f, blk, *v)) return nullptr;
+  BlockCache::Block b = v;
+  g.cache.put(f->file_id, blk, b);
+  return b;
+}
+
+ssize_t vread_at(const VFilePtr& f, void* buf, size_t n, uint64_t off) {
+  if (f->is_dir) {
+    errno = EISDIR;
+    return -1;
+  }
+  if (off >= f->size || n == 0) return 0;
+  n = static_cast<size_t>(std::min<uint64_t>(n, f->size - off));
+  auto* dst = static_cast<uint8_t*>(buf);
+  size_t done = 0;
+  while (done < n) {
+    uint64_t p = off + done;
+    uint64_t blk = p / kBlock;
+    size_t bo = static_cast<size_t>(p % kBlock);
+    auto b = get_block(f, blk);
+    if (!b) {
+      if (done) break;
+      errno = EIO;
+      return -1;
+    }
+    if (bo >= b->size()) break;
+    size_t take = std::min(b->size() - bo, n - done);
+    std::memcpy(dst + done, b->data() + bo, take);
+    done += take;
+    note_access(f, blk);
+  }
+  return static_cast<ssize_t>(done);
+}
+
+int64_t vseek(const VFilePtr& f, int64_t off, int whence) {
+  std::lock_guard<std::mutex> lk(f->pos_mu);
+  int64_t base;
+  switch (whence) {
+    case SEEK_SET: base = 0; break;
+    case SEEK_CUR: base = f->pos; break;
+    case SEEK_END: base = static_cast<int64_t>(f->size); break;
+    default: errno = EINVAL; return -1;
+  }
+  int64_t np = base + off;
+  if (np < 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  f->pos = np;
+  return np;
+}
+
+// ---------------------------------------------------------------- open / stat / dirent
+
+int vopen(const std::string& remote, int flags) {
+  if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) {
+    errno = EROFS;
+    return -1;
+  }
+  auto f = std::make_shared<VFile>();
+  f->path = remote;
+  uint32_t handle = 0;
+  uint64_t size = 0;
+  bool want_dir = (flags & O_DIRECTORY) != 0;
+  int e = 0;
+  if (!want_dir) e = fs_open(remote, handle, size);
+  if (want_dir || (e && e != ENOENT && e != ENAMETOOLONG)) {
+    FsStatResponse st{};
+    int se = fs_stat(remote, st);
+    if (se) {
+      errno = want_dir ? se : e;
+      return -1;
+    }
+    if (!(st.attributes & kAttrDirectory)) {
+      errno = want_dir ? ENOTDIR : e;
+      return -1;
+    }
+    f->is_dir = true;
+    e = 0;
+  } else if (e) {
+    errno = e;
+    return -1;
+  }
+  if (!f->is_dir) {
+    f->handle = handle;
+    f->size = size;
+  }
+  f->file_id = fnv1a(remote) ^ (f->size * 0x9E3779B97F4A7C15ull);
+
+  REAL(int, open, const char*, int, ...);
+  int fd = real_open ? real_open("/dev/null", O_RDONLY | (flags & O_CLOEXEC)) : -1;
+  if (fd < 0) {
+    int saved = real_open ? errno : ENOSYS;
+    if (!f->is_dir) fs_close_handle(handle);
+    errno = saved;
+    return -1;
+  }
+  auto& g = G();
+  {
+    std::lock_guard<std::mutex> lk(g.fd_mu);
+    g.files[fd] = f;
+    g.nfiles.fetch_add(1);
+  }
+  return fd;
+}
+
+template <class S>
+void fill_stat(S* st, const FsStatResponse& r, const std::string& path) {
+  std::memset(st, 0, sizeof *st);
+  bool dir = (r.attributes & kAttrDirectory) != 0;
+  bool ro = (r.attributes & kAttrReadOnly) != 0;
+  st->st_mode = dir ? (S_IFDIR | (ro ? 0555 : 0755)) : (S_IFREG | (ro ? 0444 : 0644));
+  st->st_nlink = dir ? 2 : 1;
+  st->st_uid = getuid();
+  st->st_gid = getgid();
+  st->st_size = dir ? 4096 : static_cast<decltype(st->st_size)>(r.size);
+  st->st_blksize = 4096;
+  st->st_blocks = static_cast<decltype(st->st_blocks)>((r.size + 511) / 512);
+  st->st_atim.tv_sec = st->st_mtim.tv_sec = st->st_ctim.tv_sec = static_cast<time_t>(r.mtime_unix);
+  st->st_ino = static_cast<decltype(st->st_ino)>(fnv1a(path));
+  st->st_dev = 0x574C;
+}
+
+template <class S>
+int stat_remote(const std::string& remote, S* st) {
+  FsStatResponse r{};
+  int e = fs_stat(remote, r);
+  if (e) {
+    errno = e;
+    return -1;
+  }
+  fill_stat(st, r, remote);
+  return 0;
+}
+
+template <class D>
+void fill_dirent(D& e, const FsDirEntry& s, uint32_t idx) {
+  std::memset(&e, 0, sizeof e);
+  e.d_ino = fnv1a(std::string_view(s.name, strnlen(s.name, kMaxName)));
+  e.d_off = idx;
+  e.d_reclen = sizeof(D);
+  e.d_type = (s.attributes & kAttrDirectory) ? DT_DIR : DT_REG;
+  size_t n = strnlen(s.name, sizeof(e.d_name) - 1);
+  std::memcpy(e.d_name, s.name, n);
+  e.d_name[n] = 0;
+}
+
+VDir* find_dir(DIR* d) {
+  auto& g = G();
+  if (g.ndirs.load(std::memory_order_relaxed) == 0) return nullptr;
+  std::lock_guard<std::mutex> lk(g.dir_mu);
+  auto it = g.dirs.find(d);
+  return it == g.dirs.end() ? nullptr : it->second.get();
+}
+
+bool take_dir(DIR* d) {
+  auto& g = G();
+  if (g.ndirs.load(std::memory_order_relaxed) == 0) return false;
+  std::lock_guard<std::mutex> lk(g.dir_mu);
+  auto it = g.dirs.find(d);
+  if (it == g.dirs.end()) return false;
+  g.dirs.erase(it);
+  g.ndirs.fetch_sub(1);
+  return true;
+}
+
+const FsDirEntry* next_entry(VDir& d) {
+  if (d.pos >= d.ents.size()) {
+    if (d.eof) return nullptr;
+    bool eof = false;
+    uint32_t next = d.next_index;
+    int e = fs_readdir(d.path, d.next_index, d.ents, next, eof);
+    d.pos = 0;
+    if (e) {
+      d.ents.clear();
+      d.eof = true;
+      errno = e;
+      return nullptr;
+    }
+    d.next_index = next;
+    d.eof = eof;
+    if (d.ents.empty()) return nullptr;
+  }
+  return &d.ents[d.pos++];
+}
+
+bool needs_mode(int flags) { return (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE; }
+
+}  // namespace
+
+#define WL_GET_MODE(flags, last)        \
+  int mode = 0;                         \
+  if (needs_mode(flags)) {              \
+    va_list ap_;                        \
+    va_start(ap_, last);                \
+    mode = va_arg(ap_, int);            \
+    va_end(ap_);                        \
+  }
+
+// ================================================================ hooks POSIX
+
+WL_EXPORT int open(const char* path, int flags, ...) {
+  WL_GET_MODE(flags, flags)
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) return vopen(remote, flags);
+  REAL(int, open, const char*, int, ...);
+  if (!real_open) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_open(path, flags, mode);
+}
+
+WL_EXPORT int openat(int dirfd, const char* path, int flags, ...) {
+  WL_GET_MODE(flags, flags)
+  std::string remote;
+  if (resolve_path(dirfd, path, remote)) return vopen(remote, flags);
+  REAL(int, openat, int, const char*, int, ...);
+  if (!real_openat) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_openat(dirfd, path, flags, mode);
+}
+
+WL_EXPORT int close(int fd) {
+  auto& g = G();
+  if (g.nfiles.load(std::memory_order_relaxed) > 0) {
+    VFilePtr f;
+    {
+      std::lock_guard<std::mutex> lk(g.fd_mu);
+      auto it = g.files.find(fd);
+      if (it != g.files.end()) {
+        f = it->second;
+        g.files.erase(it);
+        g.nfiles.fetch_sub(1);
+      }
+    }
+    if (f) {
+      vclose(f);
+      real_close_fd(fd);
+      return 0;
+    }
+  }
+  REAL(int, close, int);
+  if (!real_close) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_close(fd);
+}
+
+WL_EXPORT ssize_t read(int fd, void* buf, size_t n) {
+  if (auto f = vfile(fd)) {
+    std::lock_guard<std::mutex> lk(f->pos_mu);
+    ssize_t r = vread_at(f, buf, n, static_cast<uint64_t>(f->pos));
+    if (r > 0) f->pos += r;
+    return r;
+  }
+  REAL(ssize_t, read, int, void*, size_t);
+  if (!real_read) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_read(fd, buf, n);
+}
+
+WL_EXPORT ssize_t pread(int fd, void* buf, size_t n, off_t off) {
+  if (auto f = vfile(fd)) {
+    if (off < 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    return vread_at(f, buf, n, static_cast<uint64_t>(off));
+  }
+  REAL(ssize_t, pread, int, void*, size_t, off_t);
+  if (!real_pread) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_pread(fd, buf, n, off);
+}
+
+WL_EXPORT off_t lseek(int fd, off_t off, int whence) {
+  if (auto f = vfile(fd)) return static_cast<off_t>(vseek(f, off, whence));
+  REAL(off_t, lseek, int, off_t, int);
+  if (!real_lseek) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_lseek(fd, off, whence);
+}
+
+WL_EXPORT int stat(const char* path, struct stat* st) {
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) return stat_remote(remote, st);
+  REAL(int, stat, const char*, struct stat*);
+  if (!real_stat) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_stat(path, st);
+}
+
+WL_EXPORT int lstat(const char* path, struct stat* st) {
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) return stat_remote(remote, st);
+  REAL(int, lstat, const char*, struct stat*);
+  if (!real_lstat) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_lstat(path, st);
+}
+
+WL_EXPORT int fstat(int fd, struct stat* st) {
+  if (auto f = vfile(fd)) return stat_remote(f->path, st);
+  REAL(int, fstat, int, struct stat*);
+  if (!real_fstat) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_fstat(fd, st);
+}
+
+WL_EXPORT int fstatat(int dirfd, const char* path, struct stat* st, int flags) {
+  std::string remote;
+  if (path && path[0] == 0 && (flags & AT_EMPTY_PATH)) {
+    if (auto f = vfile(dirfd)) return stat_remote(f->path, st);
+  } else if (resolve_path(dirfd, path, remote)) {
+    return stat_remote(remote, st);
+  }
+  REAL(int, fstatat, int, const char*, struct stat*, int);
+  if (!real_fstatat) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_fstatat(dirfd, path, st, flags);
+}
+
+WL_EXPORT int access(const char* path, int mode) {
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) {
+    FsStatResponse st{};
+    int e = fs_stat(remote, st);
+    if (e) {
+      errno = e;
+      return -1;
+    }
+    if (mode & W_OK) {
+      errno = EROFS;
+      return -1;
+    }
+    return 0;
+  }
+  REAL(int, access, const char*, int);
+  if (!real_access) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_access(path, mode);
+}
+
+WL_EXPORT DIR* opendir(const char* path) {
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) {
+    FsStatResponse st{};
+    int e = fs_stat(remote, st);
+    if (e) {
+      errno = e;
+      return nullptr;
+    }
+    if (!(st.attributes & kAttrDirectory)) {
+      errno = ENOTDIR;
+      return nullptr;
+    }
+    auto d = std::make_unique<VDir>();
+    d->path = remote;
+    DIR* h = reinterpret_cast<DIR*>(d.get());
+    auto& g = G();
+    {
+      std::lock_guard<std::mutex> lk(g.dir_mu);
+      g.dirs.emplace(h, std::move(d));
+      g.ndirs.fetch_add(1);
+    }
+    return h;
+  }
+  REAL(DIR*, opendir, const char*);
+  if (!real_opendir) {
+    errno = ENOSYS;
+    return nullptr;
+  }
+  return real_opendir(path);
+}
+
+WL_EXPORT struct dirent* readdir(DIR* d) {
+  if (VDir* vd = find_dir(d)) {
+    const FsDirEntry* e = next_entry(*vd);
+    if (!e) return nullptr;
+    fill_dirent(vd->ent, *e, ++vd->emitted);
+    return &vd->ent;
+  }
+  REAL(struct dirent*, readdir, DIR*);
+  if (!real_readdir) {
+    errno = ENOSYS;
+    return nullptr;
+  }
+  return real_readdir(d);
+}
+
+WL_EXPORT int closedir(DIR* d) {
+  if (take_dir(d)) return 0;
+  REAL(int, closedir, DIR*);
+  if (!real_closedir) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_closedir(d);
+}
+
+// ================================================================ variantes 32-bit
+
+#if !defined(__LP64__)
+WL_EXPORT int open64(const char* path, int flags, ...) {
+  WL_GET_MODE(flags, flags)
+  return open(path, flags | O_LARGEFILE, mode);
+}
+
+WL_EXPORT int openat64(int dirfd, const char* path, int flags, ...) {
+  WL_GET_MODE(flags, flags)
+  return openat(dirfd, path, flags | O_LARGEFILE, mode);
+}
+
+WL_EXPORT off64_t lseek64(int fd, off64_t off, int whence) {
+  if (auto f = vfile(fd)) return static_cast<off64_t>(vseek(f, off, whence));
+  REAL(off64_t, lseek64, int, off64_t, int);
+  if (!real_lseek64) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_lseek64(fd, off, whence);
+}
+
+WL_EXPORT ssize_t pread64(int fd, void* buf, size_t n, off64_t off) {
+  if (auto f = vfile(fd)) {
+    if (off < 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    return vread_at(f, buf, n, static_cast<uint64_t>(off));
+  }
+  REAL(ssize_t, pread64, int, void*, size_t, off64_t);
+  if (!real_pread64) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_pread64(fd, buf, n, off);
+}
+
+WL_EXPORT int stat64(const char* path, struct stat64* st) {
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) return stat_remote(remote, st);
+  REAL(int, stat64, const char*, struct stat64*);
+  if (!real_stat64) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_stat64(path, st);
+}
+
+WL_EXPORT int lstat64(const char* path, struct stat64* st) {
+  std::string remote;
+  if (resolve_path(AT_FDCWD, path, remote)) return stat_remote(remote, st);
+  REAL(int, lstat64, const char*, struct stat64*);
+  if (!real_lstat64) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_lstat64(path, st);
+}
+
+WL_EXPORT int fstat64(int fd, struct stat64* st) {
+  if (auto f = vfile(fd)) return stat_remote(f->path, st);
+  REAL(int, fstat64, int, struct stat64*);
+  if (!real_fstat64) {
+    errno = ENOSYS;
+    return -1;
+  }
+  return real_fstat64(fd, st);
+}
+
+WL_EXPORT struct dirent64* readdir64(DIR* d) {
+  if (VDir* vd = find_dir(d)) {
+    const FsDirEntry* e = next_entry(*vd);
+    if (!e) return nullptr;
+    fill_dirent(vd->ent64, *e, ++vd->emitted);
+    return &vd->ent64;
+  }
+  REAL(struct dirent64*, readdir64, DIR*);
+  if (!real_readdir64) {
+    errno = ENOSYS;
+    return nullptr;
+  }
+  return real_readdir64(d);
+}
+#endif
