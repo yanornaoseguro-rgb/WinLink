@@ -1,0 +1,37 @@
+name: Build PC EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Baixar ficheiros do repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar ferramentas basicas no Windows
+        run: |
+          choco install cmake ninja mingw -y
+
+      - name: Compilar projeto PC
+        shell: cmd
+        run: |
+          if exist "WinlatorLink-PC\CMakeLists.txt" (
+            cmake -S WinlatorLink-PC -B build-pc -G "Ninja"
+            cmake --build build-pc --config Release
+          ) else (
+            echo Nao encontrei WinlatorLink-PC/CMakeLists.txt
+            exit 1
+          )
+
+      - name: Guardar o .exe para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinlatorLink-PC-EXE
+          path: |
+            build-pc/**/*.exe
+            !build-pc/**/CMakeFiles/**
