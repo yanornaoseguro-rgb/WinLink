@@ -1,0 +1,47 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar o teu repositorio
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Baixar codigo original do Winlator
+        uses: actions/checkout@v4
+        with:
+          repository: brunodev85/winlator
+          path: winlator
+
+      - name: Preparar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Copiar ficheiros Java para o Winlator
+        run: |
+          mkdir -p winlator/app/src/main/java/com/winlator/link
+          if [ -d "repo/Winlator-Android-Patch/java/com/winlator/link" ]; then
+            cp -r repo/Winlator-Android-Patch/java/com/winlator/link/. winlator/app/src/main/java/com/winlator/link/
+          fi
+
+      - name: Compilar APK de teste
+        run: |
+          cd winlator
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Guardar o .apk para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: Winlator-Mod-APK
+          path: winlator/app/build/outputs/apk/**/*.apk
