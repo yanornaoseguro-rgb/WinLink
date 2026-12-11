@@ -13,18 +13,19 @@ jobs:
       - name: Baixar ficheiros do repositorio
         uses: actions/checkout@v4
 
-      - name: Instalar ferramentas e SDL2 para MinGW64
+      - name: Instalar ferramentas, SDL2 e FFmpeg para MinGW64
         run: |
-          choco install cmake ninja mingw -y
+          choco install cmake ninja -y
           C:\msys64\usr\bin\bash.exe -lc "pacman -Syu --noconfirm || true"
-          C:\msys64\usr\bin\bash.exe -lc "pacman -S --needed --noconfirm mingw-w64-x86_64-SDL2"
+          C:\msys64\usr\bin\bash.exe -lc "pacman -S --needed --noconfirm mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-SDL2 mingw-w64-x86_64-ffmpeg"
 
       - name: Compilar projeto PC
         shell: cmd
         run: |
           if exist "WinlatorLink-PC\CMakeLists.txt" (
-            set "PATH=C:\msys64\mingw64\bin;C:\mingw64\bin;%PATH%"
-            cmake -S WinlatorLink-PC -B build-pc -G "Ninja" -DCMAKE_PREFIX_PATH="C:/msys64/mingw64"
+            set "PATH=C:\msys64\mingw64\bin;C:\Program Files\CMake\bin;%PATH%"
+            set "FFMPEG_ROOT=C:/msys64/mingw64"
+            cmake -S WinlatorLink-PC -B build-pc -G "Ninja" -DCMAKE_PREFIX_PATH="C:/msys64/mingw64" -DFFMPEG_ROOT="C:/msys64/mingw64"
             cmake --build build-pc --config Release
           ) else (
             echo Nao encontrei WinlatorLink-PC/CMakeLists.txt
