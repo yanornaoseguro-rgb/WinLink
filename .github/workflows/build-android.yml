@@ -12,14 +12,6 @@ jobs:
     steps:
       - name: Baixar o teu repositorio
         uses: actions/checkout@v4
-        with:
-          path: repo
-
-      - name: Baixar codigo original do Winlator
-        uses: actions/checkout@v4
-        with:
-          repository: brunodev85/winlator
-          path: winlator
 
       - name: Preparar Java 17
         uses: actions/setup-java@v4
@@ -27,21 +19,113 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Copiar ficheiros Java para o Winlator
+      - name: Preparar Android SDK e Gradle
+        uses: android-actions/setup-android@v3
+
+      - name: Preparar Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Montar e compilar projeto Android
         run: |
-          mkdir -p winlator/app/src/main/java/com/winlator/link
-          if [ -d "repo/Winlator-Android-Patch/java/com/winlator/link" ]; then
-            cp -r repo/Winlator-Android-Patch/java/com/winlator/link/. winlator/app/src/main/java/com/winlator/link/
+          if [ ! -d "Winlator-Android-Patch" ]; then
+            echo "Pasta Winlator-Android-Patch nao encontrada!"
+            exit 1
           fi
 
-      - name: Compilar APK de teste
-        run: |
-          cd winlator
-          chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+          # Caso 1: Ja existe projeto Gradle dentro de Winlator-Android-Patch
+          if [ -f "Winlator-Android-Patch/gradlew" ]; then
+            cd Winlator-Android-Patch
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace
+            exit 0
+          fi
+
+          # Caso 2: Monta projeto Android wrapper ao redor dos arquivos da pasta
+          mkdir -p android-build/app/src/main/java
+          mkdir -p android-build/app/src/main/res
+
+          if [ -d "Winlator-Android-Patch/java" ]; then
+            cp -r Winlator-Android-Patch/java/. android-build/app/src/main/java/
+          elif [ -d "Winlator-Android-Patch/src/main/java" ]; then
+            cp -r Winlator-Android-Patch/src/main/java/. android-build/app/src/main/java/
+          else
+            find Winlator-Android-Patch -name "*.java" -exec cp --parents {} android-build/app/src/main/java/ \;
+          fi
+
+          if [ -d "Winlator-Android-Patch/res" ]; then
+            cp -r Winlator-Android-Patch/res/. android-build/app/src/main/res/
+          fi
+
+          if [ -f "Winlator-Android-Patch/AndroidManifest.xml" ]; then
+            cp Winlator-Android-Patch/AndroidManifest.xml android-build/app/src/main/AndroidManifest.xml
+          else
+            cat << 'EOF' > android-build/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application android:label="WinlatorLink" android:allowBackup="true">
+              </application>
+          </manifest>
+          EOF
+          fi
+
+          cat << 'EOF' > android-build/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WinlatorLinkAndroid"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > android-build/build.gradle
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+
+          cat << 'EOF' > android-build/app/build.gradle
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.winlator.link'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.winlator.link"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+          }
+          EOF
+
+          cd android-build
+          gradle assembleDebug --stacktrace
 
       - name: Guardar o .apk para download
         uses: actions/upload-artifact@v4
         with:
-          name: Winlator-Mod-APK
-          path: winlator/app/build/outputs/apk/**/*.apk
+          name: WinlatorLink-Android-APK
+          path: |
+            Winlator-Android-Patch/**/build/outputs/apk/**/*.apk
+            android-build/app/build/outputs/apk/**/*.apk
