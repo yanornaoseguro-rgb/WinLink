@@ -13,15 +13,17 @@ jobs:
       - name: Baixar ficheiros do repositorio
         uses: actions/checkout@v4
 
-      - name: Instalar ferramentas basicas no Windows
+      - name: Instalar ferramentas e SDL2 para MinGW64
         run: |
           choco install cmake ninja mingw -y
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Syu --noconfirm && pacman -S --noconfirm mingw-w64-x86_64-SDL2"
 
       - name: Compilar projeto PC
         shell: cmd
         run: |
           if exist "WinlatorLink-PC\CMakeLists.txt" (
-            cmake -S WinlatorLink-PC -B build-pc -G "Ninja"
+            set "PATH=C:\msys64\mingw64\bin;C:\mingw64\bin;%PATH%"
+            cmake -S WinlatorLink-PC -B build-pc -G "Ninja" -DCMAKE_PREFIX_PATH="C:/msys64/mingw64"
             cmake --build build-pc --config Release
           ) else (
             echo Nao encontrei WinlatorLink-PC/CMakeLists.txt
