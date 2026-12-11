@@ -16,7 +16,8 @@ jobs:
       - name: Instalar ferramentas e SDL2 para MinGW64
         run: |
           choco install cmake ninja mingw -y
-          C:\msys64\usr\bin\bash.exe -lc "pacman -Syu --noconfirm && pacman -S --noconfirm mingw-w64-x86_64-SDL2"
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Syu --noconfirm || true"
+          C:\msys64\usr\bin\bash.exe -lc "pacman -S --needed --noconfirm mingw-w64-x86_64-SDL2"
 
       - name: Compilar projeto PC
         shell: cmd
